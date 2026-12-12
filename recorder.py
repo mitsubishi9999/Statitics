@@ -14,12 +14,12 @@ if not HELIUS_API_KEY:
     print("[ERROR] متغیر HELIUS_API_KEY تنظیم نشده است!", flush=True)
     sys.exit(1)
 
-RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "15"))
+RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "300"))
 HELIUS_RPC = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
 PUMPPORTAL_WS = "wss://pumpportal.fun/api/data"
 DB_PATH = "pump_data.db"
 
-POLL_INTERVAL_SEC = 3
+POLL_INTERVAL_SEC = 4        # ۱۵ درخواست در دقیقه (~۱۳,۵۰۰ اعتبار در ۱۵ ساعت روزانه)
 MAX_ACTIVE_CURVES = 100
 DEAD_TOKEN_AGE_SEC = 180
 MAX_CURVE_AGE_SEC = 2700
@@ -33,6 +33,7 @@ stats = {"tokens": 0, "snapshots": 0, "migrations": 0, "rpc_calls": 0}
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     c = conn.cursor()
     c.execute("""
         CREATE TABLE IF NOT EXISTS tokens (
@@ -42,10 +43,16 @@ def init_db():
             creator TEXT,
             created_at INTEGER,
             dev_buy_sol REAL,
+            dev_pct REAL DEFAULT 0.0,
             initial_mc_sol REAL,
             migrated_at INTEGER DEFAULT NULL
         )
     """)
+    try:
+        c.execute("ALTER TABLE tokens ADD COLUMN dev_pct REAL DEFAULT 0.0")
+    except sqlite3.OperationalError:
+        pass
+
     c.execute("""
         CREATE TABLE IF NOT EXISTS snapshots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,7 +96,7 @@ def prune_active_curves(now: int):
     if len(active_curves) > MAX_ACTIVE_CURVES:
         sorted_mints = sorted(
             active_curves.items(),
-            key=lambda kv: (kv[1]["last_r_sol"], kv[1]["created_at"])
+            key=lambda kv: (kv[1]["last_r_sol"], kv[1]["created_at"]),
         )
         for m, _ in sorted_mints[: len(active_curves) - MAX_ACTIVE_CURVES]:
             active_curves.pop(m, None)
@@ -106,7 +113,7 @@ async def listen_pumpportal(conn):
                 await ws.send(json.dumps({"method": "subscribeMigration"}))
 
                 while True:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=30)
+                    msg = await asyncio.wait_for(ws.recv(), timeout=90)
                     data = json.loads(msg)
                     tx_type = data.get("txType")
                     mint = data.get("mint")
@@ -116,14 +123,18 @@ async def listen_pumpportal(conn):
                         curve = data["bondingCurveKey"]
                         dev_sol = float(data.get("solAmount") or 0.0)
                         init_mc = float(data.get("marketCapSol") or 0.0)
+                        init_buy = float(data.get("initialBuy") or 0.0)
+                        if init_buy > 1_000_000_000:
+                            init_buy /= 1e6
+                        dev_pct = (init_buy / 1_000_000_000) * 100.0 if init_buy > 0 else 0.0
                         symbol = str(data.get("symbol") or "")[:24]
                         creator = str(data.get("traderPublicKey") or "")
 
                         cur = conn.execute(
                             """INSERT OR IGNORE INTO tokens
-                               (mint, bonding_curve, symbol, creator, created_at, dev_buy_sol, initial_mc_sol)
-                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                            (mint, curve, symbol, creator, now, dev_sol, init_mc),
+                               (mint, bonding_curve, symbol, creator, created_at, dev_buy_sol, dev_pct, initial_mc_sol)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (mint, curve, symbol, creator, now, dev_sol, dev_pct, init_mc),
                         )
                         conn.commit()
                         if cur.rowcount > 0:
@@ -146,7 +157,7 @@ async def listen_pumpportal(conn):
                         print(f"[MIGRATE] {mint[:8]}... منتقل شد به PumpSwap", flush=True)
 
         except Exception as e:
-            print(f"[WS] قطعی یا خطا ({e}) — تلاش مجدد تا {backoff}s...", flush=True)
+            print(f"[WS] قطعی یا خطا ({type(e).__name__}: {e}) — تلاش مجدد تا {backoff}s...", flush=True)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
 
@@ -185,8 +196,7 @@ async def poll_bonding_curves(conn, session: aiohttp.ClientSession):
                 if not decoded:
                     continue
                 v_sol, v_tok, r_sol, mc_sol, complete = decoded
-                # فیلتر ایمنی برای حذف جفت‌ارزهای غیر از SOL
-                if complete == 0 and not (20.0 <= v_sol <= 200.0):
+                if complete == 0 and not (10.0 <= v_sol <= 500.0):
                     active_curves.pop(mint, None)
                     continue
 
@@ -216,7 +226,7 @@ async def poll_bonding_curves(conn, session: aiohttp.ClientSession):
 
 async def poll_migrated_dexscreener(conn, session: aiohttp.ClientSession):
     while True:
-        await asyncio.sleep(10)
+        await asyncio.sleep(12)
         now = int(time.time())
         expired = [m for m, ts in migrated_tokens.items() if now - ts > MAX_POST_MIG_SEC]
         for m in expired:
@@ -255,12 +265,12 @@ async def poll_migrated_dexscreener(conn, session: aiohttp.ClientSession):
 
 async def heartbeat(start_ts: float):
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(300)  # گزارش هر ۵ دقیقه برای تمیز ماندن لاگ در اجرای ۵ ساعته
         elapsed = int((time.time() - start_ts) // 60)
         print(
-            f"[STATUS] {elapsed}/{RUN_MINUTES}m | Tokens: {stats['tokens']} | "
-            f"Active: {len(active_curves)} | Snapshots: {stats['snapshots']} | "
-            f"Migrated: {stats['migrations']} | Helius Calls: {stats['rpc_calls']}",
+            f"[STATUS] {elapsed}/{RUN_MINUTES}m | NewTokens: {stats['tokens']} | "
+            f"Active: {len(active_curves)} | NewSnaps: {stats['snapshots']} | "
+            f"Migrated: {stats['migrations']} | HeliusCalls: {stats['rpc_calls']}",
             flush=True,
         )
 
@@ -281,9 +291,12 @@ async def main():
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    # تخلیه کامل WAL به داخل فایل اصلی قبل از فشرده‌سازی و آپلود
     conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    conn.execute("PRAGMA journal_mode=DELETE;")
     conn.close()
-    print(f"[DONE] پایان ضبط! کل آمار: {stats}", flush=True)
+    print(f"[DONE] پایان ضبط! آمار این نوبت: {stats}", flush=True)
 
 
 if __name__ == "__main__":
