@@ -1,0 +1,48 @@
+name: Pump.fun Recorder & Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "مدت زمان ضبط دیتا (دقیقه)"
+        required: true
+        default: "15"
+        type: choice
+        options:
+          - "15"
+          - "60"
+          - "180"
+          - "300"
+
+jobs:
+  record-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install websockets aiohttp
+
+      - name: Run Recorder
+        env:
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+          RUN_MINUTES: ${{ inputs.duration_minutes }}
+        run: python recorder.py
+
+      - name: Run Backtester
+        run: python backtester.py
+
+      - name: Upload SQLite Database
+        uses: actions/upload-artifact@v4
+        with:
+          name: pump-data-${{ github.run_id }}
+          path: pump_data.db
+          retention-days: 14
