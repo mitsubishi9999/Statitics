@@ -2,8 +2,7 @@ name: Pump.fun Auto-Recorder & Backtest
 
 on:
   schedule:
-    # اجرای خودکار روزی ۳ نوبت ۵ ساعته (پوشش کامل آسیا، اروپا و اوج بازار آمریکا)
-    - cron: "15 0,8,16 * * *"
+    - cron: '37 5,13,21 * * *'
   workflow_dispatch:
     inputs:
       duration_minutes:
