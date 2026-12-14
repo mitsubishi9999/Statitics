@@ -1,8 +1,6 @@
 name: Pump.fun Auto-Recorder & Backtest
 
 on:
-  schedule:
-    - cron: '37 5,13,21 * * *'
   workflow_dispatch:
     inputs:
       duration_minutes:
