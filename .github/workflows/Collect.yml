@@ -1,0 +1,65 @@
+name: Pump Anti-Rug Collector V2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pump-antirug-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir aiohttp websockets
+
+      - name: Download existing database from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release download data-latest -p "pump_data.db.gz" 2>/dev/null; then
+            gunzip -f pump_data.db.gz
+            echo "Loaded existing pump_data.db"
+          else
+            echo "Starting fresh pump_data.db"
+          fi
+
+      - name: Run Anti-Rug Collector (5.5 hours)
+        env:
+          DB_PATH: pump_data.db
+          RUN_SECONDS: "19800"
+          SOLANA_RPC_URL: ${{ secrets.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com' }}
+        run: python collector.py
+
+      - name: Verify, compress, and upload Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f pump_data.db ]; then
+            echo "No database file found."
+            exit 1
+          fi
+          python -c "import sqlite3; c=sqlite3.connect('pump_data.db'); print('Integrity:', c.execute('PRAGMA quick_check').fetchone()[0]); print('Tokens:', c.execute('SELECT COUNT(*) FROM tokens').fetchone()[0], 'Migs:', c.execute('SELECT COUNT(*) FROM tokens WHERE migrated_at IS NOT NULL').fetchone()[0], 'AntiRug:', c.execute('SELECT COUNT(*) FROM antirug_checks').fetchone()[0], 'Snaps:', c.execute('SELECT COUNT(*) FROM post_snapshots').fetchone()[0])"
+          gzip -9 -c pump_data.db > pump_data.db.gz
+          gzip -t pump_data.db.gz
+          ls -lh pump_data.db.gz
+          if gh release view data-latest >/dev/null 2>&1; then
+            gh release upload data-latest pump_data.db.gz --clobber
+          else
+            gh release create data-latest pump_data.db.gz --title "Latest Anti-Rug Pump Data" --notes "Automated V2 anti-rug SQLite dataset"
+          fi
